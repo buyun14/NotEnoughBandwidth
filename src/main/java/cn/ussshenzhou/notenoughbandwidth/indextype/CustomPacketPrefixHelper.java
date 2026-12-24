@@ -71,7 +71,7 @@ public class CustomPacketPrefixHelper {
     @Nullable
     public static Identifier read(FriendlyByteBuf buf) {
         try {
-            var tryRead = new FriendlyByteBuf(buf.retainedDuplicate());
+            var tryRead = new FriendlyByteBuf(buf.duplicate());
             var tryType = tryRead.readIdentifier();
             if (valid(tryType)) {
                 return buf.readIdentifier();
