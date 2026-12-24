@@ -1,15 +1,21 @@
 package cn.ussshenzhou.notenoughbandwidth.aggregation;
 
-import cn.ussshenzhou.notenoughbandwidth.util.DefaultChannelPipelineHelper;
+import cn.ussshenzhou.notenoughbandwidth.NotEnoughBandwidthConfig;
+import cn.ussshenzhou.notenoughbandwidth.indextype.CustomPacketPrefixHelper;
+import cn.ussshenzhou.notenoughbandwidth.util.PacketBufferFactory;
 import cn.ussshenzhou.notenoughbandwidth.util.PacketUtil;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.mojang.logging.LogUtils;
-import io.netty.channel.DefaultChannelPipeline;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.network.Connection;
+import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.network.PacketEncoder;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.neoforged.neoforge.common.extensions.ICommonPacketListener;
 
 import javax.annotation.Nullable;
 import java.util.*;
@@ -47,31 +53,86 @@ public class AggregationManager {
     }
 
     public synchronized static void flushConnection(Connection connection) {
-        TIMER.execute(() -> {
-            PACKET_BUFFER.entrySet().removeIf(e -> !e.getKey().isConnected());
-            flushInternal(connection, PACKET_BUFFER.get(connection));
-        });
+        flushInternal(connection, PACKET_BUFFER.get(connection));
     }
 
-    private synchronized static void flushInternal(Connection connection, @Nullable ArrayList<AggregatedEncodePacket> packets) {
+    private static void flushInternal(Connection connection, @Nullable ArrayList<AggregatedEncodePacket> packets) {
+        if (packets == null || packets.isEmpty()) {
+            return;
+        }
+        var pending = new ArrayList<>(packets);
+        packets.clear();
+        // Serialize the whole batch on the channel thread, including Zstd context updates.
+        var loop = connection.channel().eventLoop();
+        if (loop.inEventLoop()) {
+            writePending(connection, pending);
+            return;
+        }
         try {
-            if (packets == null || packets.isEmpty()) {
-                return;
+            loop.execute(() -> writePending(connection, pending));
+        } catch (RejectedExecutionException e) {
+            // A closing channel must not cancel the periodic flush for other players.
+            LogUtils.getLogger().debug("NEB channel closed while scheduling a flush", e);
+        }
+    }
+
+    private static void writePending(Connection connection, List<AggregatedEncodePacket> pending) {
+        var channel = connection.channel();
+        if (!channel.isActive()) {
+            return;
+        }
+        var raw = channel.alloc().directBuffer();
+        var header = new FriendlyByteBuf(channel.alloc().buffer());
+        try {
+            var encoder = channel.pipeline().get(PacketEncoder.class);
+            if (encoder == null || !(connection.getPacketListener() instanceof ICommonPacketListener listener)) {
+                throw new IllegalStateException("Missing NEB play encoder or listener");
             }
-            var encoder = DefaultChannelPipelineHelper.getPacketEncoder((DefaultChannelPipeline) connection.channel().pipeline());
-            if (encoder == null) {
-                LogUtils.getLogger().error("Failed to get PacketEncoder of connection {} {}.", connection.getDirection(), connection.getRemoteAddress());
-                return;
+            if (encoder.getProtocolInfo().id() != net.minecraft.network.ConnectionProtocol.PLAY) {
+                throw new IllegalStateException("NEB batch outside the play protocol");
             }
-            var sendPackets = new ArrayList<>(packets);
-            connection.send(connection.getSending() == PacketFlow.CLIENTBOUND
-                            ? new ClientboundCustomPayloadPacket(new PacketAggregationPacket(sendPackets, encoder.getProtocolInfo(), connection))
-                            : new ServerboundCustomPayloadPacket(new PacketAggregationPacket(sendPackets, encoder.getProtocolInfo(), connection)),
-                    null, true
-            );
-            packets.clear();
+            var registries = connection.getSending() == PacketFlow.CLIENTBOUND
+                    ? ((ServerGamePacketListenerImpl) listener).player.registryAccess()
+                    : ClientRegistries.get(listener);
+            var batches = new BatchWriter(raw, NotEnoughBandwidthConfig.get().getMaxPacketSize(), bytes -> {
+                var payload = new PacketAggregationPacket(bytes, connection);
+                channel.write(connection.getSending() == PacketFlow.CLIENTBOUND
+                        ? new ClientboundCustomPayloadPacket(payload)
+                        : new ServerboundCustomPayloadPacket(payload), channel.voidPromise());
+            });
+            for (var packet : pending) {
+                var body = PacketBufferFactory.wrap(channel.alloc().buffer(), registries, listener.getConnectionType(), connection);
+                try {
+                    if (packet.encode(body, encoder.getProtocolInfo(), connection.getSending())) {
+                        header.clear();
+                        CustomPacketPrefixHelper.write(packet.type, header);
+                        header.writeVarInt(body.readableBytes());
+                        if (batches.append(header, body)) {
+                            continue;
+                        }
+                        LogUtils.getLogger().warn("Sending oversized NEB subpacket {} ({} bytes) separately", packet.type, body.readableBytes());
+                    }
+                    // Bypass Connection.send to avoid re-aggregating the fallback.
+                    batches.flush();
+                    channel.write(packet.getRawPacket(), channel.voidPromise());
+                } finally {
+                    body.release();
+                }
+            }
+            batches.flush();
+            channel.flush();
         } catch (Exception e) {
-            LogUtils.getLogger().error("Skipped: Failed to flush packets.", e);
+            channel.pipeline().fireExceptionCaught(e);
+        } finally {
+            header.release();
+            raw.release();
+        }
+    }
+
+    // Keep client-only classes out of the dedicated server class loader.
+    private static class ClientRegistries {
+        static RegistryAccess get(ICommonPacketListener listener) {
+            return ((net.minecraft.client.multiplayer.ClientPacketListener) listener).registryAccess();
         }
     }
 }

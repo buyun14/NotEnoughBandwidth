@@ -8,10 +8,9 @@ import cn.ussshenzhou.notenoughbandwidth.stat.SimpleStatManager;
 import cn.ussshenzhou.notenoughbandwidth.util.PacketBufferFactory;
 import cn.ussshenzhou.notenoughbandwidth.zstd.ZstdHelper;
 import com.mojang.logging.LogUtils;
-import io.netty.buffer.ByteBufAllocator;
 import net.minecraft.network.Connection;
 import io.netty.handler.codec.DecoderException;
-import net.minecraft.network.ProtocolInfo;
+import io.netty.buffer.ByteBuf;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.Identifier;
@@ -34,14 +33,26 @@ public class PacketAggregationPacket implements CustomPacketPayload {
     private int bakedSize;
     //----------------------------------------encode----------------------------------------
     private static final StackWalker WALKER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
-    private final ArrayList<AggregatedEncodePacket> packetsToEncode;
-    private final ProtocolInfo<?> protocolInfo;
+    private final int rawSize;
+    private final byte[] payload;
     private Connection connection;
 
-    public PacketAggregationPacket(ArrayList<AggregatedEncodePacket> packetsToEncode, ProtocolInfo<?> protocolInfo, Connection connection) {
-        this.packetsToEncode = packetsToEncode;
-        this.protocolInfo = protocolInfo;
-        this.connection = connection;
+    PacketAggregationPacket(ByteBuf raw, Connection connection) {
+        this.rawSize = raw.readableBytes();
+        if (rawSize >= 32) {
+            var compressed = ZstdHelper.compress(connection, raw);
+            try {
+                payload = new byte[compressed.readableBytes()];
+                compressed.readBytes(payload);
+                logCompressRatio(rawSize, payload.length);
+            } finally {
+                compressed.release();
+            }
+        } else {
+            payload = new byte[rawSize];
+            raw.getBytes(raw.readerIndex(), payload);
+        }
+        this.bakedSize = payload.length;
     }
 
     /**
@@ -53,7 +64,7 @@ public class PacketAggregationPacket implements CustomPacketPayload {
      *           └----------compressed----------┘
      *
      * B = bool, whether compressed
-     * S = varint, size of compressed buf. not exist if uncompressed.
+     * S = varint, size before compression. not exist if uncompressed.
      * p = prefix (medium/int/utf-8)， type of this subpacket
      * s = varint, size of this subpacket
      * d = bytes, data of this subpacket
@@ -65,30 +76,13 @@ public class PacketAggregationPacket implements CustomPacketPayload {
         if (WALKER.walk(s -> s.anyMatch(frame -> frame.getDeclaringClass() == GenericPacketSplitter.class))) {
             return;
         }
-        var rawBuf = new RegistryFriendlyByteBuf(ByteBufAllocator.DEFAULT.buffer(), buffer.registryAccess(), buffer.getConnectionType());
-        try {
-            packetsToEncode.forEach(p -> encodePackets(rawBuf, p));
-            int rawSize = rawBuf.readableBytes();
-            boolean compress = rawSize >= 32;
-            buffer.writeBoolean(compress);
-            if (compress) {
-                buffer.writeVarInt(rawSize);
-                var compressedBuf = ZstdHelper.compress(connection, rawBuf);
-                try {
-                    this.bakedSize = compressedBuf.readableBytes();
-                    logCompressRatio(rawSize, bakedSize);
-                    buffer.writeBytes(compressedBuf);
-                } finally {
-                    compressedBuf.release();
-                }
-            } else {
-                buffer.writeBytes(rawBuf);
-                this.bakedSize = rawSize;
-            }
-            SimpleStatManager.outRaw(rawSize);
-        } finally {
-            rawBuf.release();
+        boolean compress = rawSize >= 32;
+        buffer.writeBoolean(compress);
+        if (compress) {
+            buffer.writeVarInt(rawSize);
         }
+        buffer.writeBytes(payload);
+        SimpleStatManager.outRaw(rawSize);
     }
 
     private static void logCompressRatio(int rawSize, int compressedSize) {
@@ -104,39 +98,12 @@ public class PacketAggregationPacket implements CustomPacketPayload {
         }
     }
 
-    private void encodePackets(RegistryFriendlyByteBuf raw, AggregatedEncodePacket packet) {
-        var type = packet.type;
-        var d = PacketBufferFactory.wrap(
-                ByteBufAllocator.DEFAULT.buffer(),
-                raw.registryAccess(),
-                raw.getConnectionType(),
-                connection
-        );
-        try {
-            if (!packet.encode(d, protocolInfo, connection.getSending())) {
-                // Never emit a corrupted 0-byte subpacket stub; fall back to direct vanilla send!
-                var fallback = packet.getRawPacket();
-                if (fallback != null && connection != null && connection.isConnected()) {
-                    connection.send(fallback);
-                }
-                return;
-            }
-            // p
-            CustomPacketPrefixHelper.write(type, raw);
-            // s + d
-            raw.writeVarInt(d.readableBytes());
-            raw.writeBytes(d);
-        } finally {
-            d.release();
-        }
-    }
-
     //----------------------------------------decode----------------------------------------
     private RegistryFriendlyByteBuf data;
 
     public PacketAggregationPacket(RegistryFriendlyByteBuf buffer) {
-        this.protocolInfo = null;
-        this.packetsToEncode = null;
+        this.rawSize = 0;
+        this.payload = null;
         this.data = new RegistryFriendlyByteBuf(buffer.retainedDuplicate(), buffer.registryAccess(), buffer.getConnectionType());
         buffer.readerIndex(buffer.writerIndex());
     }
@@ -167,7 +134,7 @@ public class PacketAggregationPacket implements CustomPacketPayload {
         var protocol = context.connection().getInboundProtocol();
         var packets = new ArrayList<AggregatedDecodePacket>();
         while (raw.isReadable()) {
-            if (packets.size() >= 16384) {
+            if (packets.size() >= BatchWriter.MAX_PACKETS) {
                 throw new DecoderException("Too many NEB subpackets");
             }
             var type = CustomPacketPrefixHelper.read(raw);
