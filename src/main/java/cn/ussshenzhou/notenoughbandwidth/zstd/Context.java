@@ -5,12 +5,9 @@ import com.github.luben.zstd.EndDirective;
 import com.github.luben.zstd.Zstd;
 import com.github.luben.zstd.ZstdCompressCtx;
 import com.github.luben.zstd.ZstdDecompressCtx;
-import com.sun.management.HotSpotDiagnosticMXBean;
-import sun.misc.Unsafe;
+import io.netty.handler.codec.DecoderException;
 
 import java.io.Closeable;
-import java.lang.management.ManagementFactory;
-import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 
 /**
@@ -20,13 +17,19 @@ public class Context implements Closeable {
     private final ZstdCompressCtx compressCtx;
     private final ZstdDecompressCtx decompressCtx;
     private final boolean useContext;
+    private final int maxPacketSize;
 
     public Context(boolean useContext) {
+        this(useContext, NotEnoughBandwidthConfig.get().getContextLevel(), NotEnoughBandwidthConfig.get().getMaxPacketSize());
+    }
+
+    Context(boolean useContext, int windowLog, int maxPacketSize) {
+        this.maxPacketSize = maxPacketSize;
         compressCtx = new ZstdCompressCtx();
         compressCtx.setLevel(3);
         compressCtx.setContentSize(false);
         compressCtx.setMagicless(true);
-        compressCtx.setWindowLog(NotEnoughBandwidthConfig.get().getContextLevel());
+        compressCtx.setWindowLog(windowLog);
         decompressCtx = new ZstdDecompressCtx();
         decompressCtx.setMagicless(true);
         this.useContext = useContext;
@@ -44,11 +47,17 @@ public class Context implements Closeable {
     }
 
     public ByteBuffer decompress(ByteBuffer compressed, int originalSize) {
-        var dst = ByteBuffer.allocateDirect(originalSize);
+        if (originalSize <= 0 || originalSize > maxPacketSize) {
+            throw new DecoderException("Invalid NEB decompressed length: " + originalSize);
+        }
+        // Reserve one extra byte to detect output longer than advertised.
+        var dst = ByteBuffer.allocateDirect(originalSize + 1);
         decompressCtx.decompressDirectByteBufferStream(dst, compressed);
+        if (dst.position() != originalSize || compressed.hasRemaining()) {
+            throw new DecoderException("NEB decompressed length mismatch");
+        }
         dst.flip();
         return dst;
-        //return decompressCtx.decompress(compressed, originalSize);
     }
 
 
@@ -58,15 +67,4 @@ public class Context implements Closeable {
         decompressCtx.close();
     }
 
-    //private static int getBestWindowLog() {
-    //    long maxDirectMemory = getMaxDirectMemory();
-    //}
-
-    //private static long getMaxDirectMemory() {
-    //    long direct = Long.parseLong(ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class).getVMOption("MaxDirectMemorySize").getValue());
-    //    if (direct == 0) {
-    //        direct = Runtime.getRuntime().maxMemory();
-    //    }
-    //    return direct;
-    //}
 }

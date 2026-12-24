@@ -35,14 +35,20 @@ public class ZstdHelper {
     }
 
     public static ByteBuf decompress(Connection connection, ByteBuf compressed, int originalSize) {
+        return decompress(get(connection), compressed, originalSize);
+    }
+
+    static ByteBuf decompress(Context context, ByteBuf compressed, int originalSize) {
         if (compressed.isDirect()) {
-            return Unpooled.wrappedBuffer(get(connection).decompress(compressed.nioBuffer(), originalSize));
+            return Unpooled.wrappedBuffer(context.decompress(compressed.nioBuffer(), originalSize));
         } else {
             var directBuf = Unpooled.directBuffer(compressed.readableBytes());
-            compressed.getBytes(compressed.readerIndex(), directBuf);
-            var decompressed = Unpooled.wrappedBuffer(get(connection).decompress(directBuf.nioBuffer(), originalSize));
-            directBuf.release();
-            return decompressed;
+            try {
+                directBuf.writeBytes(compressed, compressed.readerIndex(), compressed.readableBytes());
+                return Unpooled.wrappedBuffer(context.decompress(directBuf.nioBuffer(), originalSize));
+            } finally {
+                directBuf.release();
+            }
         }
     }
 
