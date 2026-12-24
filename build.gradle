@@ -2,15 +2,11 @@ plugins {
     id 'java-library'
     id 'maven-publish'
     id 'idea'
-    id 'net.neoforged.moddev' version '2.0.147'
+    id 'net.neoforged.moddev' version '2.0.150'
 }
 
 version = mod_version
 group = mod_group_id
-
-repositories {
-    mavenLocal()
-}
 
 base {
     archivesName = mod_name
@@ -114,7 +110,8 @@ dependencies {
     // Example project dependency using a sister or child project:
     // implementation project(":myproject")
 
-    jarJar(implementation("com.github.luben:zstd-jni:1.+"))
+    testImplementation "junit:junit:4.13.2"
+    jarJar(implementation("com.github.luben:zstd-jni:1.6.0-2"))
 
     // For more info:
     // http://www.gradle.org/docs/current/userguide/artifact_dependencies_tutorial.html
@@ -170,3 +167,7 @@ idea {
         downloadJavadoc = true
     }
 }
+
+// ModDev supplies Minecraft and Netty to the main source set.
+sourceSets.test.compileClasspath += sourceSets.main.compileClasspath
+sourceSets.test.runtimeClasspath += sourceSets.main.runtimeClasspath
